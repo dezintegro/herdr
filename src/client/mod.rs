@@ -27,6 +27,7 @@ mod frame_output;
 #[cfg(test)]
 mod frame_output_tests;
 mod handshake;
+mod host_theme_refresh;
 mod image_files;
 mod input;
 mod loop_config;
@@ -48,6 +49,7 @@ use clipboard_forwarding::forward_clipboard;
 use config_reload::reload_local_client_config;
 use config_reload::{apply_reload, init_logging};
 use events::ClientLoopEvent;
+use host_theme_refresh::HostThemeRefreshDebounce;
 use loop_config::ClientLoopConfig;
 use shell_runtime::*;
 use state::ClientState;
@@ -677,6 +679,9 @@ async fn run_client_loop(
     let mut power_monitor = crate::platform::HostPowerMonitor::start(
         state.shell.is_some() && !is_remote_client && state.attach_escape.is_none(),
     );
+    let mut theme_monitor =
+        crate::platform::HostThemeMonitor::start(will_query_host_terminal_theme);
+    let mut host_theme_refresh = HostThemeRefreshDebounce::default();
     #[cfg(windows)]
     let mut stdin_open = true;
     while !should_quit.load(Ordering::Acquire) {
@@ -798,13 +803,18 @@ async fn run_client_loop(
                 &supervisor_tx,
             );
         }
-        let timer_delay = state
+        let timer_now = std::time::Instant::now();
+        let shell_timer_delay = state
             .shell
             .as_ref()
             .map_or(Duration::from_millis(100), |shell| {
-                shell.timer_delay(std::time::Instant::now())
+                shell.timer_delay(timer_now)
             });
-        let timer_deadline = client_timer.deadline(std::time::Instant::now(), timer_delay);
+        let timer_delay = host_theme_refresh
+            .deadline()
+            .map(|deadline| shell_timer_delay.min(deadline.saturating_duration_since(timer_now)))
+            .unwrap_or(shell_timer_delay);
+        let timer_deadline = client_timer.deadline(timer_now, timer_delay);
         let immediate_event = scheduled_activation.take();
         #[cfg(windows)]
         let event = if let Some(event) = immediate_event {
@@ -2256,6 +2266,22 @@ async fn run_client_loop(
             }
             ClientLoopEvent::Timer => {
                 client_timer.fired();
+                if theme_monitor.poll() {
+                    host_theme_refresh.note_change(now);
+                }
+                if host_theme_refresh.take_if_due(now) {
+                    // macOS Terminal.app does not send mode 2031 or focus events,
+                    // so a system appearance change is the only trigger that
+                    // re-reads its OSC 10/11 palette without a resize/WINCH.
+                    #[cfg(unix)]
+                    if will_query_host_terminal_theme {
+                        host_theme_query_pending.fetch_add(1, Ordering::AcqRel);
+                        query_host_terminal_theme();
+                        if state.shell.is_some() {
+                            query_host_terminal_appearance();
+                        }
+                    }
+                }
                 #[cfg(unix)]
                 if let Ok(mut matcher) = state.direct_graphics_response.lock() {
                     matcher.expire();

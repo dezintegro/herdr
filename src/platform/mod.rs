@@ -52,6 +52,50 @@ impl Drop for HostPowerMonitor {
     }
 }
 
+/// Watches for host system appearance changes that terminal color-scheme reports
+/// do not announce (macOS Terminal.app does not send mode 2031 or focus events).
+pub(crate) struct HostThemeMonitor {
+    events: tokio::sync::mpsc::UnboundedReceiver<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HostThemeMonitor {
+    pub(crate) fn start(enabled: bool) -> Self {
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let task = if enabled {
+            monitor_host_theme_changes(sender)
+        } else {
+            None
+        };
+        Self { events, task }
+    }
+
+    /// Drain theme-change notifications reported by the host monitor. Returns
+    /// whether any arrived since the previous call.
+    pub(crate) fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while self.events.try_recv().is_ok() {
+            changed = true;
+        }
+        changed
+    }
+}
+
+impl Drop for HostThemeMonitor {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn monitor_host_theme_changes(
+    _sender: tokio::sync::mpsc::UnboundedSender<()>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    None
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn monitor_host_power(
     _sender: tokio::sync::mpsc::UnboundedSender<HostPowerEvent>,
